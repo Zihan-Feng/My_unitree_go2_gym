@@ -1,5 +1,12 @@
 from legged_gym.envs.base.legged_robot_config import LeggedRobotCfg, LeggedRobotCfgPPO
 
+# ===== 两阶段课程开关 =====
+# 'stage1' 简单站立：锁定 stand_command=-1（只练后腿站立），速度命令置零（不许走），
+#          俯仰奖励加重收紧，关掉迈步/抬脚奖励，只要求"后腿撑稳、机身竖直"。
+# 'stage2' 进阶：放开速度命令与迈步奖励，并把前腿从"收紧贴 default"改为"自然下垂"。
+STAND_STAGE = 'stage2'
+STAGE1 = STAND_STAGE == 'stage1'
+
 class Go2_Stand_Cfg_Yu( LeggedRobotCfg ):
 
     class env:
@@ -7,7 +14,7 @@ class Go2_Stand_Cfg_Yu( LeggedRobotCfg ):
         c_frame_stack = 1 #critic 网络的堆叠帧数
         num_single_obs = 54 # =3(ang)+3(grav)+3(cmd)+12+12+12+8(分腿相位sin/cos×4)+1(stand_command)
         num_observations = int(frame_stack * num_single_obs)
-        # privileged: obs(54)+lin_vel(3)+domain(~39)+contact_mask(4) = 100
+        # privileged: obs(54) + lin_vel(3) + domain_rand(45) + contact_mask(4) = 106
         single_num_privileged_obs = 106
         num_privileged_obs = single_num_privileged_obs
         num_obs_hist = 5
@@ -22,7 +29,7 @@ class Go2_Stand_Cfg_Yu( LeggedRobotCfg ):
         test = False
 
     class terrain:
-        mesh_type = 'plane' # "heightfield" # none, plane, heightfield or trimesh
+        mesh_type = 'trimesh' # "heightfield" # none, plane, heightfield or trimesh
         horizontal_scale = 0.1 # [m]
         vertical_scale = 0.005 # [m]
         border_size = 25 # [m]
@@ -41,11 +48,15 @@ class Go2_Stand_Cfg_Yu( LeggedRobotCfg ):
         terrain_width = 8.
         num_rows= 10 # number of terrain rows (levels)
         num_cols = 20 # number of terrain cols (types)
-        # [smooth slope, rough slope, stairs up, stairs down, discrete,
-        #  single-gap, step-stone, stones-2rows, stones-1row, bridge, hurdle, ramp,
-        #  pure_rough(±3cm)]  remainder → corridor
-        terrain_proportions = [0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 1.0]
-        rough_height = 0.03  # 最后一列 pure_rough: ±3cm
+        # 15 项（严格对齐 terrain.py idx 0..14）：
+        # [0:smooth_slope, 1:rough_slope, 2:stairs_up, 3:stairs_down, 4:discrete,
+        #  5:single-gap, 6:step-stone, 7:stones-2rows, 8:stones-1row, 9:bridge,
+        #  10:hurdle, 11:ramp, 12:half_stairs_25, 13:half_stairs_30, 14:pure_rough]
+        terrain_proportions = [0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 1.0]
+        rough_height = 0.025             # pure_rough 回退默认幅值（±2.5cm）
+        rough_height_range = [0.005, 0.025]  # 梯度微粗糙地：±0.5cm ~ ±2.5cm（峰谷 1~5cm）
+        rough_flat_prob = 0.20           # 20% 子地形保留纯平地，确保平地零速稳态与抗扰零退化
+        rough_downsampled_scale = 0.2    # 20cm 水平起伏间距
         add_roughness = False
         # trimesh only:
         slope_treshold = 0.75 # slopes above this threshold will be corrected to vertical surfaces
@@ -55,6 +66,8 @@ class Go2_Stand_Cfg_Yu( LeggedRobotCfg ):
         num_commands = 4 # default: lin_vel_x, lin_vel_y, ang_vel_yaw, heading (in heading mode ang_vel_yaw is recomputed from heading error)
         resampling_time = 8. # time before command are changed[s]
         heading_command = False # if true: compute ang vel command from heading error
+        # 非 None 时锁定 stand_command 不再随机（stage1 只练后腿站立）
+        fixed_stand_command = -1 if STAGE1 else None
         # 四足 stand_command=0
         class ranges_quad:
             lin_vel_x = [-1.0, 1.0]
@@ -63,10 +76,16 @@ class Go2_Stand_Cfg_Yu( LeggedRobotCfg ):
             heading = [-3.14, 3.14]
         # 双足 handstand/legstand stand_command=±1
         class ranges_hand:
-            lin_vel_x = [-0.4, 0.4]
+            # stage1：命令全零 → tracking_lin_vel/ang_vel 变成"站住别动"的奖励
+            lin_vel_x = [0., 0.] if STAGE1 else [-0.4, 0.4]
             lin_vel_y = [-0.0, 0.0]
-            ang_vel_yaw = [-0.5, 0.5]
+            ang_vel_yaw = [0., 0.] if STAGE1 else [-0.5, 0.5]
             heading = [-3.14, 3.14]
+        # ===== 后腿站立零速防漂移门控配置 =====
+        zero_cmd_prob_handstand = 0.25   # 后腿站立额外 25% 概率采全零命令
+        yaw_deadband_handstand = 0.1     # |yaw_cmd|<0.1 置零
+        zero_cmd_lin_thresh = 0.05       # 判定零速命令的阈值
+        zero_cmd_yaw_thresh = 0.05
 
     class init_state( LeggedRobotCfg.init_state ):
         pos = [0.0, 0.0, 0.42] # x,y,z [m]
@@ -128,18 +147,45 @@ class Go2_Stand_Cfg_Yu( LeggedRobotCfg ):
         thickness = 0.01
     class domain_rand:
         randomize_friction = True
-        friction_range = [0.2,1.2]
+        friction_range = [0.15,1.2]  # 覆盖 μ=0.2 低摩擦边界
 
         randomize_restitution = True
         restitution_range = [0.0, 1.0]
 
+        # ===== 瞬时速度冲量推扰（Impulse Push）=====
         push_robots = True
-        push_interval_s = 8
-        max_push_vel_xy = 0.4
-        max_push_ang_vel = 0.4
+        push_interval_s = 6.0                       # 保留原字段（全局间隔，兼容旧逻辑）
+        push_interval_range_s = [4.0, 8.0]          # 每 env 独立随机间隔，4096 env 自然错峰
+        push_grace_s = 2.0                          # reset 后起身保护期，期间不施加任何推扰
+        push_mode = 'additive'                      # 'additive' 叠加 += / 'overwrite' 旧覆写兼容
+        max_push_vel_xy = 0.8                       # 四足水平冲量上限 ±0.8 m/s
+        max_push_ang_vel = 0.6                      # 角速度冲量上限 ±0.6 rad/s
+        max_push_vel_x_biped = 0.7                  # 双足前后冲量上限 ±0.7 m/s
+        max_push_vel_y_biped = 0.75                 # 双足侧向冲量定向强化 ±0.75 m/s
+
+        # ===== 持续外力 & 倾覆力矩扰动（Persistent Force/Torque）=====
+        persistent_disturbance = True
+        disturbance_grace_s = 2.0                   # 与起身保护期一致
+        disturbance_interval_range_s = [4.0, 8.0]   # 每 env 独立空闲倒计时
+        disturbance_duration_range_s = [0.25, 0.60] # 单次持续推搡时长
+        disturbance_mode_probs = [0.6, 0.2, 0.2]    # 纯外力 / 纯力矩 / 外力+力矩
+        # 世界/环境系（ENV_SPACE）幅值上限
+        disturbance_force_xy_quad = 55.0            # N
+        disturbance_force_z_quad = 15.0             # N
+        disturbance_torque_xy_quad = 15.0           # N·m
+        disturbance_force_x_biped = 45.0            # N，覆盖 -X 40N 翻车区
+        disturbance_force_y_biped = 45.0            # N，重点补强 +Y 20N 弱点
+        disturbance_force_z_biped = 10.0            # N
+        disturbance_torque_x_biped = 18.0           # N·m
+        disturbance_torque_y_biped = 20.0           # N·m，覆盖 -My 20N·m 仰翻区
+
+        # ===== 防崩盘抗扰渐进课程 =====
+        disturbance_curriculum = True
+        disturbance_curriculum_start_scale = 0.65   # 基于满抗扰平地模型切入粗糙微地形：0.65 平滑起步
+        disturbance_curriculum_ramp_steps = 24000   # ≈1000 PPO iter × 24 steps 爬坡回满额 1.0
 
         randomize_base_mass = True
-        added_base_mass_range = [-1,2]
+        added_base_mass_range = [-1.0,3.0]
 
         randomize_link_mass = True
         multiplied_link_mass_range = [0.9, 1.1]
@@ -175,44 +221,51 @@ class Go2_Stand_Cfg_Yu( LeggedRobotCfg ):
             tracking_lin_vel = 1.75
             tracking_ang_vel = 1.2
             # lin_vel_z = 0.2
-            # ang_vel_xy = 0.2
+            # 注意：本仓库 _reward_ang_vel_xy 是 exp(-|w_xy|)（静止=1），
+            # 所以正系数才是"抑制抖动"，与标准 legged_gym 的负系数写法相反
+            ang_vel_xy = 0.2 if STAGE1 else 0.
             torques = -0.0001
             dof_vel = -1e-4
             dof_acc = -2.5e-7
             action_rate = -0.01
-            collision = -2.0
+            collision = -2.0  # 惩罚非足端连杆碰撞
             dof_pos_limits=-2.0
 
-
-
             body_orientation_quad = 1.2
-            body_orientation_handstand = 1.2
+            body_orientation_handstand = 1.2  # 后腿直立无奇异重力投影姿态跟踪
             body_orientation_legstand = 1.2
+            pitch_rate_handstand = 0.0  # 消融保留项（默认关闭）
             base_height_quad = 1.
-            base_height_handstand = 1.
+            base_height_handstand = 1.  # 后腿直立目标基座高度 0.52 m
             base_height_legstand = 1.
             default_hip_pos=-0.5
             # default_pos_reward=0.2
 
-            gait_quad = 0.9       # stand_command=0
-            gait_handstand = 0.9   # stand_command=-1 后腿支撑（前腿空中）
-            gait_legstand = 0.9    # stand_command=1 前腿支撑（后腿空中）
+            gait_quad = 0.9       # stand_command=0 四足步态相位跟踪
+            gait_handstand = 0.9   # stand_command=-1 后腿支撑（零速时由门控切为双后足共支撑）
+            gait_legstand = 0.9    # stand_command=+1 前腿支撑（后腿腾空）
 
+            # 消融保留项（默认关闭，双足共支撑由零速门控 gait_handstand 接管）
+            rear_feet_contact_handstand = 0.0
 
             rear_contact_hand =-1.0  # 惩罚腾空腿触地（handstand 前腿 / legstand 后腿）
             foot_slip = -0.1
             foot_clearance_quad = 0.3
-            foot_clearance_handstand = 0.3
+            foot_clearance_handstand = 0.3  # 后腿摆动抬脚高度跟踪
             foot_clearance_legstand = 0.3
-            dof_pos_handstand = -0.2  # 腾空前腿贴 default
-            dof_pos_legstand = -0.2   # 腾空后腿贴 default
-            # fo
+            dof_pos_handstand = -0.2  # 腾空前腿关节姿态正则化
+            dof_pos_legstand = -0.2   # 腾空后腿关节姿态正则化
+            # ===== 后腿站立零速防漂移与静力学平衡（仅 stand_command=-1 生效） =====
+            stand_still_handstand = 1.5          # 零速时窄核奖励静止（抹平 tracking_sigma=0.25 平顶区）
+            com_over_feet_handstand = 1.0        # 零速时真实整机质心水平投影对准两后脚中点
+            lin_vel_z_world_handstand = -0.2     # 世界系竖直速度²阻尼（不影响起身）
+            ang_vel_xy_world_handstand = -0.02   # 世界系水平横滚/俯仰角速度²阻尼
 
 
         only_positive_rewards = False # if true negative total rewards are clipped at zero (avoids early termination problems)
         tracking_sigma = 0.25 # tracking reward = exp(-error^2/sigma)
         base_height_target_quad = 0.35
-        base_height_target_handstand = 0.52  # 双足
+        base_height_target_handstand = 0.52  # 双足（必须够高，四足蹲不到 0.52 → 逼它站上后腿）
         base_height_target_legstand = 0.5   # 双足
         base_height_sigma_quad = 0.05
         base_height_sigma_stand = 0.25
@@ -222,10 +275,18 @@ class Go2_Stand_Cfg_Yu( LeggedRobotCfg ):
 
         # 本仓库 get_euler_xyz：绕 +y 的正 pitch 让机身 +x 指向世界 -z（低头）
         # handstand 后腿撑、+x 朝上 → pitch ≈ -π/2；legstand 前腿撑、+x 朝下 → pitch ≈ +π/2
-        body_pitch_target_handstand = -1.57   # ≈-90°，后腿撑地、机身 x 朝上
-        body_orientation_sigma_handstand = 0.50
+        body_pitch_target_handstand = -1.5708 # -90°，后腿撑地竖直（重力投影无死锁，后仰平衡连续）
+        # 由 0.50 收紧至 0.25：抑制稳态前倾 12°，同时对 2°~4° 质心平衡微调几乎不扣分
+        body_orientation_sigma_handstand = 0.25
         body_pitch_target_legstand = 1.466    # ≈+84°，前腿撑地、机身 x 朝下
         body_orientation_sigma_legstand = 0.50
+
+        # 后腿站立时前腿目标位姿 [FL_hip, FL_thigh, FL_calf, FR_hip, FR_thigh, FR_calf]
+        # 与默认关节角对齐，确保四足→后腿起身过渡平顺
+        handstand_front_dof_target = [0.1, 0.8, -1.5, -0.1, 1.0, -1.5]
+
+        stand_still_sigma = 0.01     # v=0.1m/s → exp(-1)=0.37
+        com_over_feet_sigma = 0.01   # 偏 10cm → 0.37
 
         foot_clearance_target = 0.05
         foot_height_offset = 0.02
@@ -300,11 +361,11 @@ class Go2_Stand_PPO_Yu(LeggedRobotCfgPPO):
         value_loss_coef = 1.0
         use_clipped_value_loss = True
         clip_param = 0.2
-        entropy_coef = 0.01
+        entropy_coef = 0.001 # 微调阶段降至 0.001，防止探索噪声缓慢爬升引起零速抖动或熵膨胀
         num_learning_epochs = 5
         num_mini_batches = 4 # mini batch size = num_envs*nsteps / nminibatches
-        learning_rate = 1.e-3 #5.e-4
-        schedule = 'adaptive' # could be adaptive, fixed
+        learning_rate = 1.e-4 # 续训微调推荐使用 1e-4；从零训练请改回 3e-4
+        schedule = 'fixed' # could be adaptive, fixed
         gamma = 0.99
         lam = 0.95
         desired_kl = 0.01
@@ -344,7 +405,7 @@ class Go2_Stand_PPO_Yu(LeggedRobotCfgPPO):
         max_iterations = 50000 # number of policy updates
 
         # logging
-        save_interval = 100 # check for potential saves every this many iterations
+        save_interval = 100 # 每 100 轮保存一个 model 检查点
         experiment_name = 'go2_stand'
         run_name = ''
         # load and resume

@@ -248,10 +248,21 @@ class Terrain:
             self.add_roughness(terrain)
             terrain.idx = 13
         elif len(self.proportions) > 14 and choice < self.proportions[14]:
-            # 最后一列：纯粗糙地 ±rough_height（默认 ±3cm）
-            h = getattr(self.cfg, "rough_height", 0.03)
-            terrain_utils.random_uniform_terrain(
-                terrain, min_height=-h, max_height=h, step=0.005, downsampled_scale=0.2)
+            # 最后一列：纯粗糙地 ±rough_height（默认 ±3cm）；
+            # 若配置 rough_height_range，则按 rough_flat_prob 混入平地保底 + 梯度微粗糙地
+            h_range = getattr(self.cfg, "rough_height_range", None)
+            flat_prob = float(getattr(self.cfg, "rough_flat_prob", 0.0))
+            if h_range is not None:
+                if random.random() < flat_prob:
+                    h = 0.0
+                else:
+                    h = random.uniform(float(h_range[0]), float(h_range[1]))
+            else:
+                h = float(getattr(self.cfg, "rough_height", 0.03))
+            if h > 1e-6:
+                ds_scale = float(getattr(self.cfg, "rough_downsampled_scale", 0.2))
+                terrain_utils.random_uniform_terrain(
+                    terrain, min_height=-h, max_height=h, step=0.005, downsampled_scale=ds_scale)
             terrain.idx = 14
         else:
             # corridor

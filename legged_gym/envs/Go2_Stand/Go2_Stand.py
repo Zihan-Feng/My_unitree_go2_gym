@@ -71,6 +71,8 @@ class Go2_Stand_Robot(BaseTask):
         for _ in range(self.cfg.control.decimation):
             self.torques = self._compute_torques(self.delayed_actions[:, _]).view(self.torques.shape)
             self.gym.set_dof_actuation_force_tensor(self.sim, gymtorch.unwrap_tensor(self.torques))
+            # 持续外力/力矩必须在每个物理子步 simulate 之前重新施加（ENV_SPACE，世界系）
+            self._apply_persistent_disturbance()
             self.gym.simulate(self.sim)
             if self.device == 'cpu':
                 self.gym.fetch_results(self.sim, True)
@@ -122,11 +124,17 @@ class Go2_Stand_Robot(BaseTask):
         self._update_gait()
         self._post_physics_step_callback()
         self.base_euler_xyz = get_euler_xyz_tensor(self.base_quat)
+        self._update_heading()
         # compute observations, rewards, resets, ...
         self.check_termination()
         self.compute_reward()
 
         env_ids = self.reset_buf.nonzero(as_tuple=False).flatten()
+        # 修复上游残留 bug：当本步无环境 reset (len(env_ids)==0) 时，reset_idx 提前返回会导致
+        # self.extras["time_outs"] 一直残留上一轮全员超时的 True 张量，每步多加 gamma*V(s) 把 value_loss 打爆到 8e4
+        self.extras = {}
+        if self.cfg.env.send_timeouts:
+            self.extras["time_outs"] = self.time_out_buf
         self.reset_idx(env_ids)
 
         self.compute_observations() # in some cases a simulation step might be required to refresh some obs (for example body positions)
@@ -141,6 +149,7 @@ class Go2_Stand_Robot(BaseTask):
     def check_termination(self):
         """ Check if environments need to be reset
         """
+        # 仅按机身/终止接触件触地与回合超时终止，允许大俯仰起身及受扰后自主恢复
         self.reset_buf = torch.any(torch.norm(self.contact_forces[:, self.termination_contact_indices, :], dim=-1) > 1., dim=1)
         self.time_out_buf = self.episode_length_buf > self.max_episode_length # no terminal reward for time-outs
         self.reset_buf |= self.time_out_buf
@@ -154,7 +163,6 @@ class Go2_Stand_Robot(BaseTask):
 
         Args:
             env_ids (list[int]): List of environment ids which must be reset
-            last_root_vel 这个变量没有重置，基座的线速度角速度
         """
         if len(env_ids) == 0:
             return
@@ -166,8 +174,8 @@ class Go2_Stand_Robot(BaseTask):
             self.update_command_curriculum(env_ids)
         
         # reset robot states
-        self._reset_dofs(env_ids)# 关节角度设置为0.5 15 倍的默认关节角度。速度设置为0
-        self._reset_root_states(env_ids)#根节点位置设置 平地就默认位置，随机地形就要随机位置 线速度，角速度随机 -0.5 0.5
+        self._reset_dofs(env_ids)  # 关节角度在 [0.5, 1.5] 倍默认角间随机初始化，速度置零
+        self._reset_root_states(env_ids)  # 根节点位置与初始线/角速度随机初始化
 
         self._resample_commands(env_ids)
         if self.cfg.domain_rand.randomize_pd_gains:
@@ -180,11 +188,15 @@ class Go2_Stand_Robot(BaseTask):
         self.last_dof_vel[env_ids] = 0.
         self.episode_length_buf[env_ids] = 0
         self.reset_buf[env_ids] = 1
+        # 清理该批 env 的抗扰状态（外力/力矩立即归零，倒计时重新随机错峰）
+        self._reset_disturbance_idx(env_ids)
         # fill extras
         self.extras["episode"] = {}
         for key in self.episode_sums.keys():
             self.extras["episode"]['rew_' + key] = torch.mean(self.episode_sums[key][env_ids]) / self.max_episode_length_s
             self.episode_sums[key][env_ids] = 0.
+        # 记录抗扰课程缩放，便于监控曲线
+        self.extras["episode"]["disturbance_scale"] = self._get_disturbance_scale()
         # log additional curriculum info
         if self.cfg.terrain.curriculum:
             self.extras["episode"]["terrain_level"] = torch.mean(self.terrain_levels.float())
@@ -194,6 +206,7 @@ class Go2_Stand_Robot(BaseTask):
         if self.cfg.env.send_timeouts:
             self.extras["time_outs"] = self.time_out_buf
         self.base_euler_xyz = get_euler_xyz_tensor(self.base_quat)
+        self._update_heading()
         self.obs_hist_buf[env_ids] = 0
         self.prev_privileged_obs_buf[env_ids] = 0
     def compute_reward(self):
@@ -233,6 +246,10 @@ class Go2_Stand_Robot(BaseTask):
         self.phase = (self.episode_length_buf * self.dt) % period / period
         self.leg_phase = (self.phase.unsqueeze(1) + self.gait_offsets) % 1.0
         self.is_stance = self.leg_phase < duty
+        # 零速门控（Humanoid-Gym 思路）：后腿站立 + 零速命令时，期望两后脚同时支撑，不再催单脚抬起
+        still = self._handstand_zero_cmd_mask()
+        if torch.any(still):
+            self.is_stance[still] = True
 
         contact = self.contact_forces[:, self.feet_indices, 2] > 1.
         self.contact_filt = torch.logical_or(contact, self.last_contacts_all)
@@ -241,8 +258,7 @@ class Go2_Stand_Robot(BaseTask):
     def compute_observations(self):
         """ Computes observations (DreamWaQ: hist + prev_privileged + [obs|lin_vel|...]) """
         contact_mask = self.contact_forces[:, self.feet_indices, 2] > 1.
-        # 分腿步态时钟（照抄 quad2hand 的 clock_input）：四腿各自 sin/cos 相位共 8 维，
-        # 腿间对角结构（offsets）显式进入 obs，策略可直接读到"该哪条腿支撑/摆动"
+        # 分腿步态时钟：四腿各自 sin/cos 相位共 8 维，将腿间对角相位差显式送入观测
         clock_input = torch.cat([torch.sin(2 * torch.pi * self.leg_phase),
                                  torch.cos(2 * torch.pi * self.leg_phase)], dim=-1)
 
@@ -444,8 +460,12 @@ class Go2_Stand_Robot(BaseTask):
         if self.cfg.terrain.measure_heights:
             self.measured_heights = self._get_heights()
         self.measured_feet_heights = self._get_feet_heights()
-        if self.cfg.domain_rand.push_robots and  (self.common_step_counter % self.cfg.domain_rand.push_interval == 0):
-            self._push_robots()
+        # 每 env 独立错峰的速度冲量推扰（含起身保护期）
+        if self.cfg.domain_rand.push_robots:
+            self._update_push_robots()
+        # 持续外力 / 倾覆力矩状态机（每个控制步更新一次）
+        if getattr(self.cfg.domain_rand, 'persistent_disturbance', False):
+            self._update_persistent_disturbance()
 
     def _resample_commands(self, env_ids):
         """按 stand_command 用四足 / 双足两套速度范围重采样命令。"""
@@ -453,9 +473,14 @@ class Go2_Stand_Robot(BaseTask):
             return
 
         # stand_command ∈ {-1=handstand, 0=四足, 1=legstand}，先定模式再采速度
-        self.stand_command[env_ids] = torch.randint(
-            0, 3, (len(env_ids), 1), device=self.device, dtype=torch.long
-        ).float() - 1.0
+        # fixed_stand_command 非 None 时锁定模式（stage1 只练后腿站立），不再随机
+        fixed = getattr(self.cfg.commands, 'fixed_stand_command', None)
+        if fixed is None:
+            self.stand_command[env_ids] = torch.randint(
+                0, 3, (len(env_ids), 1), device=self.device, dtype=torch.long
+            ).float() - 1.0
+        else:
+            self.stand_command[env_ids] = float(fixed)
         cmd = self.stand_command[env_ids].squeeze(-1)
         quad_ids = env_ids[cmd == 0]
         hand_ids = env_ids[cmd != 0]
@@ -469,6 +494,40 @@ class Go2_Stand_Robot(BaseTask):
         xy_zero_mask = torch.rand(len(env_ids), device=self.device) > 0.9
         self.commands[env_ids[xy_zero_mask], :2] = 0.0
         self.commands[env_ids, :2] *= (torch.norm(self.commands[env_ids, :2], dim=1) > 0.1).unsqueeze(1)
+
+        # 后腿站立：小 yaw 死区 + 额外提高「全零命令」采样比例，让零速站稳有足够训练样本
+        hs_mask = cmd == -1
+        yaw_db = getattr(self.cfg.commands, 'yaw_deadband_handstand', 0.0)
+        if yaw_db > 0:
+            small_yaw = hs_mask & (torch.abs(self.commands[env_ids, 2]) < yaw_db)
+            self.commands[env_ids[small_yaw], 2] = 0.0
+        p_zero = getattr(self.cfg.commands, 'zero_cmd_prob_handstand', 0.0)
+        if p_zero > 0:
+            extra_zero = hs_mask & (torch.rand(len(env_ids), device=self.device) < p_zero)
+            self.commands[env_ids[extra_zero], :3] = 0.0
+
+    def _handstand_zero_cmd_mask(self):
+        """后腿站立模式（stand_command=-1）且速度命令为零。"""
+        lin_th = getattr(self.cfg.commands, 'zero_cmd_lin_thresh', 0.05)
+        yaw_th = getattr(self.cfg.commands, 'zero_cmd_yaw_thresh', 0.05)
+        zero = (torch.norm(self.commands[:, :2], dim=1) < lin_th) & (torch.abs(self.commands[:, 2]) < yaw_th)
+        return zero & (self.stand_command.squeeze(-1) == -1)
+
+    def _update_heading(self):
+        """大俯仰连续左轴水平航向角：将机身左轴 +y_body=(0,1,0) 旋转到世界系，
+        水平面内正前方恰为其顺时针旋转 90°：(left_y, -left_x)，故 yaw = atan2(-left_x, left_y)。
+        在非侧翻工作域内对任意俯仰角 θ ∈ [-180°, +180°]（四足 0°、起身过渡、后腿竖直 -90°、
+        微后仰 -95°、前腿倒立 +84°）均连续无跳变，消除欧拉角 ±90° 处万向节死锁与分支翻转。"""
+        left_w = quat_apply(self.base_quat, self.left_vec)
+        self.heading_yaw = torch.atan2(-left_w[:, 0], left_w[:, 1])
+
+    def _gravity_orientation_reward(self, pitch_target, sigma):
+        """重力投影向量跟踪（Li et al. ICRA2024 / MuJoCo Playground）：
+        目标俯仰 p（本仓库约定正 p 低头）对应机体系重力 g* = (sin p, 0, -cos p)。
+        小角度下 ||g-g*||^2 ≈ 角度误差^2，与原欧拉版 sigma 尺度一致，但跨越 ±90° 连续无跳变。"""
+        g_t = torch.tensor([np.sin(pitch_target), 0.0, -np.cos(pitch_target)], device=self.device)
+        err = torch.sum(torch.square(self.projected_gravity - g_t), dim=1)
+        return torch.exp(-err / sigma)
 
     def _sample_vel_commands(self, env_ids, ranges):
         """用给定 ranges 采样线速度 / 角速度（或 heading）。"""
@@ -546,16 +605,247 @@ class Go2_Stand_Robot(BaseTask):
                                                      gymtorch.unwrap_tensor(self.root_states),
                                                      gymtorch.unwrap_tensor(env_ids_int32), len(env_ids_int32))
 
-    def _push_robots(self):
-        """ Random pushes the robots. Emulates an impulse by setting a randomized base velocity. 
-            给机器人一个随机速度
+    # ------------------------------------------------------------------
+    # 平地强抗扰：瞬时速度冲量 + 持续外力/倾覆力矩 + 渐进课程
+    # ------------------------------------------------------------------
+    def _seconds_to_steps(self, seconds):
+        """把秒数换算为控制步数（至少 0；正数至少 1 步）。"""
+        seconds = float(seconds)
+        if seconds <= 0.0:
+            return 0
+        return max(1, int(round(seconds / self.dt)))
+
+    def _sample_countdown_steps(self, range_s, shape):
+        """按 [lo_s, hi_s] 秒范围采样随机整数步数（用于每 env 独立错峰）。"""
+        lo_s, hi_s = float(range_s[0]), float(range_s[1])
+        if hi_s < lo_s:
+            lo_s, hi_s = hi_s, lo_s
+        lo = max(1, int(round(lo_s / self.dt)))
+        hi = max(lo, int(round(hi_s / self.dt)))
+        if hi <= lo:
+            return torch.full(shape, lo, dtype=torch.long, device=self.device)
+        return torch.randint(lo, hi + 1, shape, dtype=torch.long, device=self.device)
+
+    def _init_disturbance_buffers(self):
+        """初始化抗扰状态机缓冲区。拆成独立 helper 便于纯 CPU 单元测试。"""
+        dr = self.cfg.domain_rand
+        push_range = getattr(dr, 'push_interval_range_s',
+                             [getattr(dr, 'push_interval_s', 6.0)] * 2)
+        idle_range = getattr(dr, 'disturbance_interval_range_s', [4.0, 8.0])
+        self.push_countdown = self._sample_countdown_steps(push_range, (self.num_envs,))
+        self.disturbance_idle_steps = self._sample_countdown_steps(idle_range, (self.num_envs,))
+        self.disturbance_active_steps = torch.zeros(
+            self.num_envs, dtype=torch.long, device=self.device)
+        self.disturbance_forces = torch.zeros(
+            self.num_envs, self.num_bodies, 3, dtype=torch.float32,
+            device=self.device).contiguous()
+        self.disturbance_torques = torch.zeros(
+            self.num_envs, self.num_bodies, 3, dtype=torch.float32,
+            device=self.device).contiguous()
+
+    def _get_disturbance_scale(self) -> float:
+        """抗扰课程缩放：start → 1.0 线性爬坡。"""
+        dr = self.cfg.domain_rand
+        if not getattr(dr, 'disturbance_curriculum', False):
+            return 1.0
+        start = float(getattr(dr, 'disturbance_curriculum_start_scale', 1.0))
+        ramp_steps = max(1, int(getattr(dr, 'disturbance_curriculum_ramp_steps', 1)))
+        progress = min(1.0, max(0.0, float(self.common_step_counter) / float(ramp_steps)))
+        return start + (1.0 - start) * progress
+
+    def _update_push_robots(self):
+        """每控制步推进的错峰瞬时冲量推扰。"""
+        dr = self.cfg.domain_rand
+        grace_steps = self._seconds_to_steps(getattr(dr, 'push_grace_s', 0.0))
+        eligible = self.episode_length_buf >= grace_steps
+        # 保护期内不扣减、不触发
+        self.push_countdown[eligible] -= 1
+        due_ids = ((self.push_countdown <= 0) & eligible).nonzero(as_tuple=False).flatten()
+        if due_ids.numel() == 0:
+            return
+        self._push_robots(due_ids)
+        push_range = getattr(dr, 'push_interval_range_s',
+                             [getattr(dr, 'push_interval_s', 6.0)] * 2)
+        self.push_countdown[due_ids] = self._sample_countdown_steps(
+            push_range, (due_ids.numel(),))
+
+    def _push_robots(self, env_ids=None):
+        """随机速度冲量推扰（兼容无参调用）。
+
+        additive 模式在现有基座速度上 += 叠加并做数值保护 clamp；overwrite 模式
+        保留旧行为（直接覆写）。仅调用一次 set_actor_root_state_tensor[_indexed]。
         """
-        max_vel = self.cfg.domain_rand.max_push_vel_xy
-        max_angle=self.cfg.domain_rand.max_push_ang_vel
-        self.root_states[:, 7:9] = torch_rand_float(-max_vel, max_vel, (self.num_envs, 2), device=self.device) # lin vel x/y
-        self.gym.set_actor_root_state_tensor(self.sim, gymtorch.unwrap_tensor(self.root_states))
-        self.root_states[:, 10:13] = torch_rand_float(-max_angle, max_angle, (self.num_envs, 3), device=self.device) # lin vel x/y
-        self.gym.set_actor_root_state_tensor(self.sim, gymtorch.unwrap_tensor(self.root_states))
+        if env_ids is None:
+            env_ids = torch.arange(self.num_envs, device=self.device, dtype=torch.long)
+        else:
+            env_ids = env_ids.to(device=self.device, dtype=torch.long).flatten()
+        if env_ids.numel() == 0:
+            return
+
+        dr = self.cfg.domain_rand
+        n = env_ids.numel()
+        scale = self._get_disturbance_scale()
+        max_xy = float(getattr(dr, 'max_push_vel_xy', 0.4)) * scale
+        max_x_biped = float(getattr(dr, 'max_push_vel_x_biped', max_xy)) * scale
+        max_y_biped = float(getattr(dr, 'max_push_vel_y_biped', max_xy)) * scale
+        max_ang = float(getattr(dr, 'max_push_ang_vel', 0.4)) * scale
+
+        is_biped = (self.stand_command[env_ids].squeeze(-1) != 0)
+        quad = ~is_biped
+        dv_x = torch.zeros(n, dtype=torch.float, device=self.device)
+        dv_y = torch.zeros(n, dtype=torch.float, device=self.device)
+        if quad.any():
+            m = int(quad.sum().item())
+            dv_x[quad] = torch_rand_float(-max_xy, max_xy, (m, 1), device=self.device).squeeze(-1)
+            dv_y[quad] = torch_rand_float(-max_xy, max_xy, (m, 1), device=self.device).squeeze(-1)
+        if is_biped.any():
+            m = int(is_biped.sum().item())
+            dv_x[is_biped] = torch_rand_float(-max_x_biped, max_x_biped, (m, 1), device=self.device).squeeze(-1)
+            dv_y[is_biped] = torch_rand_float(-max_y_biped, max_y_biped, (m, 1), device=self.device).squeeze(-1)
+        dw = torch_rand_float(-max_ang, max_ang, (n, 3), device=self.device)
+
+        if str(getattr(dr, 'push_mode', 'additive')).lower() == 'overwrite':
+            # 旧覆写兼容模式
+            self.root_states[env_ids, 7:9] = torch.stack((dv_x, dv_y), dim=1)
+            self.root_states[env_ids, 10:13] = dw
+        else:
+            # additive：在现有速度上叠加，并限制极端叠加飞出
+            self.root_states[env_ids, 7:9] += torch.stack((dv_x, dv_y), dim=1)
+            self.root_states[env_ids, 10:13] += dw
+            self.root_states[env_ids, 7:9] = torch.clamp(
+                self.root_states[env_ids, 7:9], -2.5, 2.5)
+            self.root_states[env_ids, 10:13] = torch.clamp(
+                self.root_states[env_ids, 10:13], -4.0, 4.0)
+
+        # 关键修复：一次性写回，绝不连调两次
+        if n == self.num_envs:
+            self.gym.set_actor_root_state_tensor(
+                self.sim, gymtorch.unwrap_tensor(self.root_states))
+        else:
+            env_ids_int32 = env_ids.to(dtype=torch.int32)
+            self.gym.set_actor_root_state_tensor_indexed(
+                self.sim,
+                gymtorch.unwrap_tensor(self.root_states),
+                gymtorch.unwrap_tensor(env_ids_int32),
+                n,
+            )
+
+    def _update_persistent_disturbance(self):
+        """持续外力/力矩状态机：每个控制步推进一次倒计时并触发到期扰动。"""
+        if not getattr(self.cfg.domain_rand, 'persistent_disturbance', False):
+            return
+        dr = self.cfg.domain_rand
+        base = self.base_body_index
+        grace_steps = self._seconds_to_steps(getattr(dr, 'disturbance_grace_s', 0.0))
+        interval_range = getattr(dr, 'disturbance_interval_range_s', [4.0, 8.0])
+
+        active_mask = self.disturbance_active_steps > 0
+        if torch.any(active_mask):
+            self.disturbance_active_steps[active_mask] -= 1
+            done = active_mask & (self.disturbance_active_steps <= 0)
+            if torch.any(done):
+                self.disturbance_active_steps[done] = 0
+                self.disturbance_forces[done, base, :] = 0.0
+                self.disturbance_torques[done, base, :] = 0.0
+                self.disturbance_idle_steps[done] = self._sample_countdown_steps(
+                    interval_range, (int(done.sum().item()),))
+
+        idle_mask = (self.disturbance_active_steps == 0) & \
+                    (self.episode_length_buf >= grace_steps)
+        self.disturbance_idle_steps[idle_mask] -= 1
+        trigger_ids = ((self.disturbance_idle_steps <= 0) & idle_mask).nonzero(
+            as_tuple=False).flatten()
+        if trigger_ids.numel() == 0:
+            return
+
+        n = trigger_ids.numel()
+        dur_range = getattr(dr, 'disturbance_duration_range_s', [0.25, 0.60])
+        self.disturbance_active_steps[trigger_ids] = self._sample_countdown_steps(
+            dur_range, (n,))
+        # 先清空整批（确保非 base body 恒为 0），再只写 base body
+        self.disturbance_forces[trigger_ids] = 0.0
+        self.disturbance_torques[trigger_ids] = 0.0
+
+        probs = torch.tensor(
+            getattr(dr, 'disturbance_mode_probs', [0.6, 0.2, 0.2]),
+            dtype=torch.float, device=self.device)
+        probs = probs / probs.sum()
+        # mode: 0=仅外力, 1=仅力矩, 2=外力+力矩
+        mode = torch.multinomial(probs, n, replacement=True)
+
+        scale = self._get_disturbance_scale()
+        is_biped = (self.stand_command[trigger_ids].squeeze(-1) != 0)
+        quad = ~is_biped
+        fx = torch.zeros(n, dtype=torch.float, device=self.device)
+        fy = torch.zeros(n, dtype=torch.float, device=self.device)
+        fz = torch.zeros(n, dtype=torch.float, device=self.device)
+        mx = torch.zeros(n, dtype=torch.float, device=self.device)
+        my = torch.zeros(n, dtype=torch.float, device=self.device)
+
+        if quad.any():
+            m = int(quad.sum().item())
+            lim_xy = float(getattr(dr, 'disturbance_force_xy_quad', 55.0)) * scale
+            lim_z = float(getattr(dr, 'disturbance_force_z_quad', 15.0)) * scale
+            lim_t = float(getattr(dr, 'disturbance_torque_xy_quad', 15.0)) * scale
+            fx[quad] = torch_rand_float(-lim_xy, lim_xy, (m, 1), device=self.device).squeeze(-1)
+            fy[quad] = torch_rand_float(-lim_xy, lim_xy, (m, 1), device=self.device).squeeze(-1)
+            fz[quad] = torch_rand_float(-lim_z, lim_z, (m, 1), device=self.device).squeeze(-1)
+            mx[quad] = torch_rand_float(-lim_t, lim_t, (m, 1), device=self.device).squeeze(-1)
+            my[quad] = torch_rand_float(-lim_t, lim_t, (m, 1), device=self.device).squeeze(-1)
+        if is_biped.any():
+            m = int(is_biped.sum().item())
+            lim_x = float(getattr(dr, 'disturbance_force_x_biped', 45.0)) * scale
+            lim_y = float(getattr(dr, 'disturbance_force_y_biped', 45.0)) * scale
+            lim_z = float(getattr(dr, 'disturbance_force_z_biped', 10.0)) * scale
+            lim_mx = float(getattr(dr, 'disturbance_torque_x_biped', 18.0)) * scale
+            lim_my = float(getattr(dr, 'disturbance_torque_y_biped', 20.0)) * scale
+            fx[is_biped] = torch_rand_float(-lim_x, lim_x, (m, 1), device=self.device).squeeze(-1)
+            fy[is_biped] = torch_rand_float(-lim_y, lim_y, (m, 1), device=self.device).squeeze(-1)
+            fz[is_biped] = torch_rand_float(-lim_z, lim_z, (m, 1), device=self.device).squeeze(-1)
+            mx[is_biped] = torch_rand_float(-lim_mx, lim_mx, (m, 1), device=self.device).squeeze(-1)
+            my[is_biped] = torch_rand_float(-lim_my, lim_my, (m, 1), device=self.device).squeeze(-1)
+
+        force_on = (mode != 1).float()
+        torque_on = (mode != 0).float()
+        self.disturbance_forces[trigger_ids, base, 0] = fx * force_on
+        self.disturbance_forces[trigger_ids, base, 1] = fy * force_on
+        self.disturbance_forces[trigger_ids, base, 2] = fz * force_on
+        self.disturbance_torques[trigger_ids, base, 0] = mx * torque_on
+        self.disturbance_torques[trigger_ids, base, 1] = my * torque_on
+        self.disturbance_torques[trigger_ids, base, 2] = 0.0
+
+    def _apply_persistent_disturbance(self):
+        """每个物理子步施力：必须使用 ENV_SPACE（世界/环境系）。"""
+        if not getattr(self.cfg.domain_rand, 'persistent_disturbance', False):
+            return
+        if not torch.any(self.disturbance_active_steps > 0):
+            return
+        self.gym.apply_rigid_body_force_tensors(
+            self.sim,
+            gymtorch.unwrap_tensor(self.disturbance_forces),
+            gymtorch.unwrap_tensor(self.disturbance_torques),
+            gymapi.ENV_SPACE,
+        )
+
+    def _reset_disturbance_idx(self, env_ids):
+        """Reset 时立即清理抗扰状态并重新随机化倒计时。"""
+        if env_ids is None:
+            return
+        env_ids = env_ids.to(device=self.device, dtype=torch.long).flatten()
+        if env_ids.numel() == 0:
+            return
+        dr = self.cfg.domain_rand
+        self.disturbance_active_steps[env_ids] = 0
+        self.disturbance_forces[env_ids] = 0.0
+        self.disturbance_torques[env_ids] = 0.0
+        push_range = getattr(dr, 'push_interval_range_s',
+                             [getattr(dr, 'push_interval_s', 6.0)] * 2)
+        idle_range = getattr(dr, 'disturbance_interval_range_s', [4.0, 8.0])
+        self.push_countdown[env_ids] = self._sample_countdown_steps(
+            push_range, (env_ids.numel(),))
+        self.disturbance_idle_steps[env_ids] = self._sample_countdown_steps(
+            idle_range, (env_ids.numel(),))
+
     def _update_terrain_curriculum(self, env_ids):
         """ Implements the game-inspired curriculum.
 
@@ -638,7 +928,9 @@ class Go2_Stand_Robot(BaseTask):
         self.rigid_state = gymtorch.wrap_tensor(rigid_body_state).view(self.num_envs, self.num_bodies, 13)
 
         self.contact_forces = gymtorch.wrap_tensor(net_contact_forces).view(self.num_envs, -1, 3) # shape: num_envs, num_bodies, xyz axis
-        self.stand_command=torch.zeros(self.num_envs,1, dtype=torch.float, device=self.device)
+        _fixed_stand = getattr(self.cfg.commands, 'fixed_stand_command', None)
+        self.stand_command=torch.full((self.num_envs,1), 0. if _fixed_stand is None else float(_fixed_stand),
+                                      dtype=torch.float, device=self.device)
         self.feet_pos = self.rigid_state[:, self.feet_indices, 0:3]
         self.feet_vel = self.rigid_state[:, self.feet_indices, 7:10]
         self.front_feet_pos = self.rigid_state[:, self.front_foot_indices, 0:3]
@@ -650,6 +942,7 @@ class Go2_Stand_Robot(BaseTask):
         self.noise_scale_vec = self._get_noise_scale_vec(self.cfg)
         self.gravity_vec = to_torch(get_axis_params(-1., self.up_axis_idx), device=self.device).repeat((self.num_envs, 1))
         self.forward_vec = to_torch([1., 0., 0.], device=self.device).repeat((self.num_envs, 1))
+        self.left_vec = to_torch([0., 1., 0.], device=self.device).repeat((self.num_envs, 1))
         self.torques = torch.zeros(self.num_envs, self.num_actions, dtype=torch.float, device=self.device, requires_grad=False)
         self.p_gains = torch.zeros(self.num_actions, dtype=torch.float, device=self.device, requires_grad=False)
         self.d_gains = torch.zeros(self.num_actions, dtype=torch.float, device=self.device, requires_grad=False)
@@ -670,6 +963,7 @@ class Go2_Stand_Robot(BaseTask):
         self.leg_phase = torch.zeros(self.num_envs, 4, dtype=torch.float, device=self.device, requires_grad=False)
         self.is_stance = torch.zeros(self.num_envs, 4, dtype=torch.bool, device=self.device, requires_grad=False)
         self.contact_filt = torch.zeros(self.num_envs, 4, dtype=torch.bool, device=self.device, requires_grad=False)
+        self.heading_yaw = torch.zeros(self.num_envs, dtype=torch.float, device=self.device, requires_grad=False)
         self._update_gait()
         self.base_lin_vel = quat_rotate_inverse(self.base_quat, self.root_states[:, 7:10])
         self.base_ang_vel = quat_rotate_inverse(self.base_quat, self.root_states[:, 10:13])
@@ -683,6 +977,7 @@ class Go2_Stand_Robot(BaseTask):
         self.feet_height_points = self._init_feet_height_points()
         self.measured_feet_heights = self._get_feet_heights()
         self.base_euler_xyz = get_euler_xyz_tensor(self.base_quat)
+        self._update_heading()
         # DreamWaQ history / previous privileged
         self.obs_hist_buf = torch.zeros(self.num_envs, self.cfg.env.num_history_obs, dtype=torch.float, device=self.device)
         self.prev_privileged_obs_buf = torch.zeros_like(self.privileged_obs_buf)
@@ -703,6 +998,14 @@ class Go2_Stand_Robot(BaseTask):
                 if self.cfg.control.control_type in ["P", "V"]:
                     print(f"PD gain of joint {name} were not defined, setting them to zero")
         self.default_dof_pos = self.default_dof_pos.unsqueeze(0)
+
+        # 前腿"自然下垂"目标位姿（handstand 站立时前腿指向下方），(1, 6) 对应 [FL_hip,FL_thigh,FL_calf,FR_hip,FR_thigh,FR_calf]
+        self.handstand_front_dof_target = torch.tensor(
+            self.cfg.rewards.handstand_front_dof_target, dtype=torch.float, device=self.device
+        ).unsqueeze(0)
+
+        # 抗扰状态缓冲区（每 env 独立倒计时，天然错峰）
+        self._init_disturbance_buffers()
 
     def _prepare_reward_function(self):
         """ Prepares a list of reward functions, whcih will be called to compute the total reward.
@@ -856,6 +1159,8 @@ class Go2_Stand_Robot(BaseTask):
         self.env_frictions = torch.zeros(self.num_envs, 1, dtype=torch.float32, device=self.device)
 
         self.body_mass = torch.zeros(self.num_envs, 1, dtype=torch.float32, device=self.device, requires_grad=False)
+        body_masses_list = []
+        body_coms_list = []
         for i in range(self.num_envs):
             # create env instance
             env_handle = self.gym.create_env(self.sim, env_lower, env_upper, int(np.sqrt(self.num_envs)))
@@ -870,10 +1175,15 @@ class Go2_Stand_Robot(BaseTask):
             self.gym.set_actor_dof_properties(env_handle, actor_handle, dof_props)
             body_props = self.gym.get_actor_rigid_body_properties(env_handle, actor_handle)
             body_props = self._process_rigid_body_props(body_props, i)
+            body_masses_list.append([p.mass for p in body_props])
+            body_coms_list.append([[p.com.x, p.com.y, p.com.z] for p in body_props])
             self.gym.set_actor_rigid_body_properties(env_handle, actor_handle, body_props, recomputeInertia=True)
             self.envs.append(env_handle)
             self.actor_handles.append(actor_handle)
 
+        # 每个 env 各连杆质量与局部质心偏移（含 domain rand），用于精确计算整机世界系质心
+        self.body_masses = torch.tensor(body_masses_list, dtype=torch.float, device=self.device)
+        self.body_local_coms = torch.tensor(body_coms_list, dtype=torch.float, device=self.device)
         self.feet_indices = torch.zeros(len(feet_names), dtype=torch.long, device=self.device, requires_grad=False)
         for i in range(len(feet_names)):
             self.feet_indices[i] = self.gym.find_actor_rigid_body_handle(self.envs[0], self.actor_handles[0], feet_names[i])
@@ -893,6 +1203,11 @@ class Go2_Stand_Robot(BaseTask):
         self.rear_foot_indices = torch.zeros(len(rear_feet), dtype=torch.long, device=self.device, requires_grad=False)
         for i in range(len(rear_feet)):
             self.rear_foot_indices[i] = self.gym.find_actor_rigid_body_handle(self.envs[0], self.actor_handles[0], rear_feet[i])
+
+        # 基座刚体索引：持续外力/力矩只作用于 base body
+        base_handle = self.gym.find_actor_rigid_body_handle(
+            self.envs[0], self.actor_handles[0], "base")
+        self.base_body_index = int(base_handle) if base_handle >= 0 else 0
 
     def _get_env_origins(self):
         """ Sets environment origins. On rough terrain the origins are defined by the terrain platforms.
@@ -1202,19 +1517,13 @@ class Go2_Stand_Robot(BaseTask):
 
     def _reward_tracking_lin_vel(self):
         # Tracking of linear velocity commands
-        yaw = self.base_euler_xyz[:, 2]
+        yaw = self.heading_yaw  # 无奇异点朝向（原 base_euler_xyz[:,2] 在后腿站立越过 -90° 时翻转 180°）
         vx_heading = self.root_states[:, 7] * torch.cos(yaw) + self.root_states[:, 8] * torch.sin(yaw)
         vy_heading = -self.root_states[:, 7] * torch.sin(yaw) + self.root_states[:, 8] * torch.cos(yaw)
         vx_error = self.commands[:, 0] - vx_heading
         vy_error = self.commands[:, 1] - vy_heading
-        # 0=四足跟踪 xy；±1=双足(handstand/legstand)只跟踪 x
-        cmd = self.stand_command.squeeze(-1)
-        is_quad = (cmd == 0).float()
-        is_biped = (cmd != 0).float()
-        lin_vel_error = (
-            (torch.square(vx_error) + torch.square(vy_error)) * is_quad
-            + torch.square(vx_error) * is_biped
-        )
+        # 四足和双足都跟踪 xy：双足侧向命令恒为 0，因此同时惩罚侧向漂移（零速度能停稳）
+        lin_vel_error = torch.square(vx_error) + torch.square(vy_error)
         return torch.exp(-lin_vel_error / self.cfg.rewards.tracking_sigma) #* self._tracking_vel_gate()
 
     def _reward_tracking_ang_vel(self):
@@ -1239,24 +1548,24 @@ class Go2_Stand_Robot(BaseTask):
         return reward * (self.stand_command.squeeze(-1) == 0).float()
 
     def _reward_body_orientation_handstand(self):
-        """handstand：roll≈0，pitch≈-1.57（后腿撑、机身 x 朝上）。stand_command=-1。"""
-        roll_error = torch.square(self.base_euler_xyz[:, 0])
-        pitch_error = torch.square(
-            self.base_euler_xyz[:, 1] - self.cfg.rewards.body_pitch_target_handstand
-        )
-        reward = torch.exp(
-            -(roll_error + pitch_error) / self.cfg.rewards.body_orientation_sigma_handstand
+        """handstand：机身朝向 body_pitch_target_handstand（默认 -90°，后腿撑地竖直）。stand_command=-1。
+        改用重力投影向量，修复欧拉角在 -90° 处的万向节死锁（越过竖直面 roll 跳 ±180° 导致奖励归零）。"""
+        reward = self._gravity_orientation_reward(
+            self.cfg.rewards.body_pitch_target_handstand,
+            self.cfg.rewards.body_orientation_sigma_handstand,
         )
         return reward * (self.stand_command.squeeze(-1) == -1).float()
 
+    def _reward_pitch_rate_handstand(self):
+        """handstand：惩罚机身俯仰角速度²（限制起身速度，防止起太快后仰倒地）。stand_command=-1。"""
+        rate = torch.square(self.base_ang_vel[:, 1])
+        return rate * (self.stand_command.squeeze(-1) == -1).float()
+
     def _reward_body_orientation_legstand(self):
-        """legstand：roll≈0，pitch≈+1.466（前腿撑、机身 x 朝下）。stand_command=1。"""
-        roll_error = torch.square(self.base_euler_xyz[:, 0])
-        pitch_error = torch.square(
-            self.base_euler_xyz[:, 1] - self.cfg.rewards.body_pitch_target_legstand
-        )
-        reward = torch.exp(
-            -(roll_error + pitch_error) / self.cfg.rewards.body_orientation_sigma_legstand
+        """legstand：pitch≈+1.466（前腿撑、机身 x 朝下）。stand_command=1。重力投影版，无 +90° 奇异点。"""
+        reward = self._gravity_orientation_reward(
+            self.cfg.rewards.body_pitch_target_legstand,
+            self.cfg.rewards.body_orientation_sigma_legstand,
         )
         return reward * (self.stand_command.squeeze(-1) == 1).float()
 
@@ -1323,6 +1632,11 @@ class Go2_Stand_Robot(BaseTask):
             + rear_contact * (cmd == 1).float()
         )
 
+    def _reward_rear_feet_contact_handstand(self):
+        """handstand：两只后脚同时着地才满分，直接奖励"后腿撑稳"。stand_command=-1。"""
+        rear_contact = torch.sum(self.contact_filt[:, 2:4].float(), dim=1) / 2.0
+        return rear_contact * (self.stand_command.squeeze(-1) == -1).float()
+
     def _foot_clearance_reward(self, foot_ids):
         """摆动腿抬脚高度跟踪（参考 Walk-These-Ways）：
         ‖v_xy‖ · (foot_z - terrain - target - offset)²，无 contact 门控。
@@ -1354,13 +1668,48 @@ class Go2_Stand_Robot(BaseTask):
         return self._foot_clearance_reward([0, 1]) * (self.stand_command.squeeze(-1) == 1).float()
 
     def _reward_dof_pos_handstand(self):
-        """handstand：前腿腾空，惩罚前腿关节偏离 default。stand_command=-1。"""
+        """handstand：前腿腾空，惩罚前腿关节偏离目标位姿（自然下垂）。stand_command=-1。"""
         front_dof_indices = [0, 1, 2, 3, 4, 5]
+        target = self.handstand_front_dof_target  # (1, 6) 前腿自然下垂目标
         reward = torch.sum(
-            torch.square(self.dof_pos[:, front_dof_indices] - self.default_dof_pos[:, front_dof_indices]),
+            torch.square(self.dof_pos[:, front_dof_indices] - target),
             dim=-1,
         )
         return reward * (self.stand_command.squeeze(-1) == -1).float()
+
+    # ---------- 后腿站立零速防漂移（新增） ----------
+    def _reward_stand_still_handstand(self):
+        """后腿站立 + 零速命令：窄核惩罚世界系水平线速度与偏航角速度（抹平 tracking_sigma=0.25 的平顶容忍区）。"""
+        v_xy = torch.sum(torch.square(self.root_states[:, 7:9]), dim=1)
+        w_z = torch.square(self.root_states[:, 12])
+        err = v_xy + 0.1 * w_z
+        rew = torch.exp(-err / self.cfg.rewards.stand_still_sigma)
+        return rew * self._handstand_zero_cmd_mask().float()
+
+    def _reward_com_over_feet_handstand(self):
+        """后腿站立 + 零速命令：整机真实质心（含各连杆局部 com 与随机化偏移）水平投影对准两后脚中点。"""
+        pos = self.rigid_state[:, :, 0:3]
+        quat = self.rigid_state[:, :, 3:7]
+        com_offset_w = quat_apply(
+            quat.reshape(-1, 4), self.body_local_coms.reshape(-1, 3)
+        ).view(self.num_envs, self.num_bodies, 3)
+        com_bodies = pos + com_offset_w
+        m = self.body_masses
+        com_xy = torch.sum(com_bodies[:, :, :2] * m.unsqueeze(-1), dim=1) / torch.sum(m, dim=1, keepdim=True)
+        feet_xy = torch.mean(self.rigid_state[:, self.rear_foot_indices, 0:2], dim=1)
+        err = torch.sum(torch.square(com_xy - feet_xy), dim=1)
+        rew = torch.exp(-err / self.cfg.rewards.com_over_feet_sigma)
+        return rew * self._handstand_zero_cmd_mask().float()
+
+    def _reward_lin_vel_z_world_handstand(self):
+        """后腿站立：惩罚世界系竖直速度²（截断防 PhysX 偶发穿透尖峰）。"""
+        vz_sq = torch.square(self.root_states[:, 9]).clamp(max=10.0)
+        return vz_sq * (self.stand_command.squeeze(-1) == -1).float()
+
+    def _reward_ang_vel_xy_world_handstand(self):
+        """后腿站立：惩罚世界系水平轴角速度²（截断防 PhysX 偶发穿透尖峰）。"""
+        wxy_sq = torch.sum(torch.square(self.root_states[:, 10:12]), dim=1).clamp(max=25.0)
+        return wxy_sq * (self.stand_command.squeeze(-1) == -1).float()
 
     def _reward_dof_pos_legstand(self):
         """legstand：后腿腾空，惩罚后腿关节偏离 default。stand_command=1。"""

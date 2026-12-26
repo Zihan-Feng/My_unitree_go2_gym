@@ -270,6 +270,9 @@ class DreamWaQRunner:
         if load_optimizer and "optimizer_state_dict" in loaded_dict:
             try:
                 self.alg.optimizer.load_state_dict(loaded_dict["optimizer_state_dict"])
+                # 修复：载入的优化器状态会把 lr 覆盖回 checkpoint 里的旧值（fixed schedule 下永不再改），这里强制用当前配置
+                for param_group in self.alg.optimizer.param_groups:
+                    param_group["lr"] = self.alg.learning_rate
             except (ValueError, KeyError) as e:
                 print(f"[DreamWaQRunner] skip optimizer load (architecture changed): {e}")
         self.current_learning_iteration = loaded_dict.get("iter", 0)

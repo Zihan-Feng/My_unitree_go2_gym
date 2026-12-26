@@ -13,15 +13,17 @@ from pynput import keyboard
 class VelocityArrowViewer:
     """封装手柄/键盘输入 + MuJoCo user_scn 箭头绘制。"""
 
-    def __init__(self, max_cmd=(1.5, 1.0, 1.5), dead_zone=0.1, gears=None):
+    def __init__(self, max_cmd=(1.5, 1.0, 1.5), dead_zone=0.1, gears=None, key_profile="default"):
         """
         Args:
             max_cmd: (vx_max, vy_max, yaw_max) 命令最大值，默认前进 1.5。
             dead_zone: 手柄摇杆死区。
             gears: 速度档位列表（档位值=前进最大速度 m/s），默认 [0.5, 1.0, 1.5]。
+            key_profile: 'default' (6/7/8/9/-/=/1/2/3/4) 或 'wasd' (w/s/a/d/q/e, r/0归零, -/=切档)。
         """
         self.max_cmd = max_cmd
         self.dead_zone = dead_zone
+        self.key_profile = key_profile
 
         # 速度档位（对齐 dreamwaq_80）：LB/键2 降档，RB/键3·4 升档；档位值=前进最大速度
         self.gears = list(gears) if gears is not None else [0.5, 1.0, 1.5]
@@ -31,8 +33,11 @@ class VelocityArrowViewer:
 
         # 当前命令（vx, vy, yaw）
         self.cmd = np.zeros(3, dtype=np.float32)
-        # 键盘增量：vx ±0.1（对齐 dreamwaq_80），vy ±0.3，yaw ±0.5
-        self.key_step = np.array([0.1, 0.3, 0.5], dtype=np.float32)
+        # 键盘增量：wasd 模式更细腻（vx ±0.1, vy ±0.2, yaw ±0.25）
+        if key_profile == "wasd":
+            self.key_step = np.array([0.1, 0.2, 0.25], dtype=np.float32)
+        else:
+            self.key_step = np.array([0.1, 0.3, 0.5], dtype=np.float32)
 
         # ----- 手柄初始化（pygame）-----
         pygame.init()
@@ -43,7 +48,10 @@ class VelocityArrowViewer:
         self._try_open_joystick(verbose=True)
         if not self.use_joystick:
             print("[viewer_utils] 未检测到手柄，使用键盘控制（运行中插入手柄会自动接管）。")
-        print("  键盘: 6/7=加/减前进, 8/9=左/右平移, -/=左转/右转, 1=归零, 2/3/4=1/2/3档")
+        if key_profile == "wasd":
+            print("  键盘: W/S=前后, A/D=左/右平移, Q/E=左/右转, R或0=速度归零, -/==降/升档")
+        else:
+            print("  键盘: 6/7=加/减前进, 8/9=左/右平移, -/=左转/右转, 1=归零, 2/3/4=1/2/3档")
         print("  手柄: 左摇杆移动, 右摇杆转向(axis3), LB/RB 降/升档")
         print(f"[viewer_utils] 档位表（LB 降档 / RB 升档）:")
         for i, g in enumerate(self.gears):
@@ -105,47 +113,75 @@ class VelocityArrowViewer:
         self._prev_rb = rb
 
     def _on_key_press(self, key):
-        """键盘控制（对齐 dreamwaq_80）。"""
+        """键盘控制（支持 default 与 wasd 两套键位）。"""
         try:
-            if key.char == '6':
+            ch = key.char
+        except AttributeError:
+            return
+        if not ch:
+            return
+        if self.key_profile == "wasd":
+            c = ch.lower()
+            if c == 'w':
                 self.cmd[0] += self.key_step[0]
-            elif key.char == '7':
+            elif c == 's':
                 self.cmd[0] -= self.key_step[0]
-            elif key.char == '8':
+            elif c == 'a':
                 self.cmd[1] += self.key_step[1]
-            elif key.char == '9':
+            elif c == 'd':
                 self.cmd[1] -= self.key_step[1]
-            elif key.char == '-':
+            elif c == 'q':
                 self.cmd[2] += self.key_step[2]
-            elif key.char == '=':
+            elif c == 'e':
                 self.cmd[2] -= self.key_step[2]
-            elif key.char == '1':
+            elif c in ('r', '0'):
                 self.cmd[:] = 0
-            elif key.char == '2':
+            elif c == '-':
+                self._change_gear(-1)
+                return
+            elif c == '=':
+                self._change_gear(+1)
+                return
+            else:
+                return
+        else:
+            if ch == '6':
+                self.cmd[0] += self.key_step[0]
+            elif ch == '7':
+                self.cmd[0] -= self.key_step[0]
+            elif ch == '8':
+                self.cmd[1] += self.key_step[1]
+            elif ch == '9':
+                self.cmd[1] -= self.key_step[1]
+            elif ch == '-':
+                self.cmd[2] += self.key_step[2]
+            elif ch == '=':
+                self.cmd[2] -= self.key_step[2]
+            elif ch == '1':
+                self.cmd[:] = 0
+            elif ch == '2':
                 self.gear_idx = 0
                 self._clip_cmd()
                 print(f"\n[档位] -> {self._format_gear_limits()}")
                 return
-            elif key.char == '3':
+            elif ch == '3':
                 self.gear_idx = min(1, len(self.gears) - 1)
                 self._clip_cmd()
                 print(f"\n[档位] -> {self._format_gear_limits()}")
                 return
-            elif key.char == '4':
+            elif ch == '4':
                 self.gear_idx = min(2, len(self.gears) - 1)
                 self._clip_cmd()
                 print(f"\n[档位] -> {self._format_gear_limits()}")
                 return
             else:
                 return
-            self._clip_cmd()
-            print(
-                f"\r[键盘] cmd: vx={self.cmd[0]:.2f}, vy={self.cmd[1]:.2f}, yaw={self.cmd[2]:.2f} | "
-                f"档位 {self._format_gear_limits()}   ",
-                end='',
-            )
-        except AttributeError:
-            pass
+        self._clip_cmd()
+        print(
+            f"\r[键盘] cmd: vx={self.cmd[0]:.2f}, vy={self.cmd[1]:.2f}, yaw={self.cmd[2]:.2f} | "
+            f"档位 {self._format_gear_limits()}   ",
+            end='',
+        )
 
     def _try_open_joystick(self, verbose=False):
         """打开第一个手柄；支持启动后再插入。"""
