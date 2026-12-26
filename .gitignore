@@ -23,3 +23,13 @@ zcode/
 .kilo/
 .cursor/
 .curosr/
+
+# Thesis, handover docs, personal/intermediate files, and local recordings
+thesis/
+交接文档.md
+毕业论文*.md
+Go2_Edu实机部署*.md
+videos/
+*.bak
+deploy_real/logs/
+deploy_real/models/

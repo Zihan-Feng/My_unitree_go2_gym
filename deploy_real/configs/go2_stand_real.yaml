@@ -1,0 +1,144 @@
+# Go2 Edu 三模式站立策略 (go2_stand / DreamWaQ 54x6=324) 实机部署配置
+# 架构红线：禁止修改 54 维观测结构、不对称 default_dof_pos 和关节映射表！
+
+# ============ DDS 话题与网卡 ============
+lowcmd_topic: "rt/lowcmd"
+lowstate_topic: "rt/lowstate"
+domain_id: 0
+
+# ============ 策略权重（支持 .onnx 或 .pt，自动按扩展名切换后端） ============
+# 相对路径按 deploy_real/ 所在仓库根目录或配置文件所在目录自动解析
+policy_path: "logs/go2_stand/exported/policies/policy_dwaq.onnx"
+policy_fallback_pt: "logs/go2_stand/exported/policies/policy_dwaq.pt"
+
+# ============ 关节顺序映射（严禁修改） ============
+# 策略顺序 (policy[i]): FL(0..2), FR(3..5), RL(6..8), RR(9..11)
+# Unitree Go2 SDK 顺序 (motor[m]): FR(0..2), FL(3..5), RR(6..8), RL(9..11)
+leg_joint2motor_idx: [3, 4, 5, 0, 1, 2, 9, 10, 11, 6, 7, 8]
+
+# ============ 严格对齐训练的默认站姿与控制参数（严禁对称化修改！） ============
+# FL/RL 大腿=0.8, FR/RR 大腿=1.0（继承自主基线训练权重，改了会导致实机站偏/摔倒）
+default_dof_pos: [
+  0.1,  0.8, -1.5,   # FL_hip, FL_thigh, FL_calf
+ -0.1,  1.0, -1.5,   # FR_hip, FR_thigh, FR_calf
+  0.1,  0.8, -1.5,   # RL_hip, RL_thigh, RL_calf
+ -0.1,  1.0, -1.5,   # RR_hip, RR_thigh, RR_calf
+]
+
+# 标准训练 PD 参数（电机端硬件闭环位置 PD）
+kps: [28.0, 28.0, 28.0, 28.0, 28.0, 28.0, 28.0, 28.0, 28.0, 28.0, 28.0, 28.0]
+kds: [0.7,  0.7,  0.7,  0.7,  0.7,  0.7,  0.7,  0.7,  0.7,  0.7,  0.7,  0.7]
+
+# 启动/武装站立阶段平滑 PD（更温和，避免插值过冲）
+startup_kps: [30.0, 30.0, 30.0, 30.0, 30.0, 30.0, 30.0, 30.0, 30.0, 30.0, 30.0, 30.0]
+startup_kds: [1.0,  1.0,  1.0,  1.0,  1.0,  1.0,  1.0,  1.0,  1.0,  1.0,  1.0,  1.0]
+
+# --low-gain 吊架首次联调温和增益（仅作用于 --low-gain 模式）
+low_gain_kps: [20.0, 20.0, 20.0, 20.0, 20.0, 20.0, 20.0, 20.0, 20.0, 20.0, 20.0, 20.0]
+low_gain_kds: [0.6,  0.6,  0.6,  0.6,  0.6,  0.6,  0.6,  0.6,  0.6,  0.6,  0.6,  0.6]
+
+# ============ 观测与动作维度（严格对齐 Go2_Stand_Cfg_Yu） ============
+num_actions: 12
+num_single_obs: 54
+num_obs_hist: 5          # 5 历史 + 1 当前 = 6 帧 → 324 维
+action_scale: 0.25
+clip_observations: 100.0
+clip_actions: 100.0
+
+obs_scales:
+  lin_vel: 2.0
+  ang_vel: 0.25
+  dof_pos: 1.0
+  dof_vel: 0.05
+
+# 分腿步态时钟（[45:49] sin×4, [49:53] cos×4，顺序 FL, FR, RL, RR）
+cycle_time: 0.5
+gait_offsets: [0.0, 0.5, 0.5, 0.0]
+
+# ============ 控制频率 ============
+control_dt: 0.02         # 50 Hz 策略推理主循环（严格对齐 dt=0.005 * decimation=4）
+lowcmd_dt: 0.002         # 500 Hz 独立 LowCmd 硬件发包线程
+
+# ============ 遥控器速度映射与防误触 ============
+# 摇杆死区与符号：标准宇树手柄 ly>0=前(+vx), lx>0=右(-vy), rx>0=右(-yaw)
+# 请先跑 check_go2_lowstate.py 肉眼确认方向，如有反号直接改此处符号即可
+stick_deadzone: 0.08
+stick_sign:
+  vx: 1.0                # 对应 ly
+  vy: -1.0               # 对应 lx
+  yaw: -1.0              # 对应 rx
+
+# 各模式实机速度上限（首测比仿真更保守，熟练后可逐步放宽至训练上限）
+cmd_limits_quad:
+  lin_vel_x: 0.6         # 训练上限 1.0 m/s
+  lin_vel_y: 0.4         # 训练上限 0.8 m/s
+  ang_vel_yaw: 0.8       # 训练上限 1.0 rad/s
+
+cmd_limits_biped:
+  lin_vel_x: 0.4         # 放开至训练全量上限 0.4 m/s，留足前后行走余量
+  lin_vel_y: 0.0         # 双足模式强锁侧移为 0
+  ang_vel_yaw: 0.4       # 训练上限 0.5 rad/s
+
+# ============ Sim2Real 实机质心与俯仰零点校准（基于实机 .npz 遥测标定） ============
+# 1) handstand_pitch_trim_deg: 后腿站立时对观测重力向量施加的俯仰零点补偿（度，平滑过渡）
+#    实机遥测零速稳态为 -84.6°（前倾约 5° 导致前漂），+3.2° 引导机身微后仰回正至 ~-89.5° 对齐后脚踝
+# 2) *_vx_bias: 零摇杆下的前进速度微调偏置 (m/s)，抵消残余原地踏步微漂
+sim2real_trim:
+  handstand_pitch_trim_deg: 3.2
+  legstand_pitch_trim_deg: 0.0
+  quad_vx_bias: 0.04
+  handstand_vx_bias: 0.0
+  legstand_vx_bias: 0.0
+
+# 速度一阶低通滤波平滑系数（0~1，越小越柔和；避免猛推摇杆导致双足瞬间失稳）
+cmd_smooth_alpha: 0.2
+
+# 切入双足（后腿站立/前腿倒立）前的安全门控：要求摇杆近似回中
+biped_switch_max_cmd: 0.15
+
+# ============ 启动插值与安全保护 ============
+startup_hold_s: 1.0      # 接管后先保持当前姿态 1.0s
+startup_ramp_s: 2.5      # 2.5s 余弦平滑插值到 default_dof_pos
+startup_stand_s: 0.5     # 到达默认姿态后稳定 0.5s 并预填充 6 帧观测历史
+blend_in_s: 0.5          # 按 START 进入策略后前 0.5s 动作由 0→1 线性混入
+damping_kd: 3.0          # 阻尼急停 Kd（kp=0, tau=0, 柔和泄力）
+damping_stop_s: 1.5      # 急停时持续发送阻尼命令 1.5s
+
+# 策略顺序下的官方 Go2 分关节力矩上限 (N·m): hip/thigh=23.7, calf=45.43
+# 500 Hz 发布线程据此反算裁剪 q_des (clip_by_torque_limit)，既保硬件 PD 又防超扭
+clip_by_torque_limit: true
+torque_limits: [
+  23.7, 23.7, 45.43,     # FL_hip, FL_thigh, FL_calf
+  23.7, 23.7, 45.43,     # FR_hip, FR_thigh, FR_calf
+  23.7, 23.7, 45.43,     # RL_hip, RL_thigh, RL_calf
+  23.7, 23.7, 45.43,     # RR_hip, RR_thigh, RR_calf
+]
+
+# 策略顺序下的 URDF 关节软限位（比物理硬限位收窄约 0.05 rad 防止撞限位）
+joint_pos_lower: [
+  -1.00, -1.50, -2.68,   # FL
+  -1.00, -1.50, -2.68,   # FR
+  -1.00, -0.48, -2.68,   # RL
+  -1.00, -0.48, -2.68,   # RR
+]
+joint_pos_upper: [
+   1.00,  3.40, -0.86,   # FL
+   1.00,  3.40, -0.86,   # FR
+   1.00,  4.45, -0.86,   # RL
+   1.00,  4.45, -0.86,   # RR
+]
+
+# 看门狗与三模式安全阈值（绝不对 pitch 设限！后腿站立/前腿倒立 pitch 正常达 ±90°）
+safety:
+  state_timeout_s: 0.10           # LowState 超时 >100ms 触发阻尼急停
+  target_timeout_s: 0.12          # 50Hz 主循环卡死 >120ms，500Hz 线程自主切阻尼
+  max_abs_gvec_y: 0.78            # 仅防严重侧翻（|gvec[1]| > 0.78 ≈ 侧倾 >51°），放行 ±90° 俯仰
+  max_joint_speed: 25.0           # 实测关节转速异常保护 (rad/s)
+  max_abs_action: 12.0            # 策略输出异常幅值保护
+  max_consecutive_late_steps: 10  # 50Hz 主循环连续超时次数上限
+  min_battery_voltage: 24.0       # 电池连续欠压保护 (V)
+  low_voltage_hold_s: 0.50        # 瞬时压降容忍时长 (s)
+  max_motor_temp_c: 75            # 电机过温保护 (°C)
+  max_motor_lost_increment: 15    # 电机通信丢包增量上限
+  max_zero_temp_motors: 3         # 超过 3 个电机温度同时归零视为状态失效
+  check_tilt_in_policy: true      # 吊架测试若大幅旋转机架可临时关闭
